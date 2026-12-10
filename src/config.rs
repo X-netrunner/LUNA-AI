@@ -699,7 +699,7 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             base_url: "http://localhost:11434".into(),
-            model: "qwen2.5:7b-instruct".into(),
+            model: "qwen3.5:9b".into(),
             temperature: 0.7,
             max_tokens: 2048,
             enable_thinking: true,
