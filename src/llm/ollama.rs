@@ -559,7 +559,7 @@ fn think_rejects() -> &'static std::sync::Mutex<std::collections::HashSet<String
 /// so both words are required.
 fn rejects_thinking(body: &str) -> bool {
     let b = body.to_lowercase();
-    b.contains("think")
+    b.contains("support") && b.contains("think")
 }
 
 fn model_rejects_think(model: &str) -> bool {
@@ -1014,22 +1014,35 @@ impl OllamaClient {
         let mut stream = response.bytes_stream();
         let mut full_text = String::new();
         let mut thinking_buf = String::new();
-        let mut buffer = String::new();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut done = false;
 
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk.context("Stream error")?;
-            let text = std::str::from_utf8(&bytes).context("Non-UTF8 from Ollama")?;
-            buffer.push_str(text);
+        while !done {
+            let next_chunk = stream.next().await;
+            let eof = next_chunk.is_none();
+            if let Some(chunk) = next_chunk {
+                let bytes = chunk.context("Stream error")?;
+                buffer.extend_from_slice(&bytes);
+            }
 
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer = buffer[pos + 1..].to_string();
+            loop {
+                let line_bytes = if let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buffer.drain(..=pos).collect();
+                    line
+                } else if eof && !buffer.is_empty() {
+                    std::mem::take(&mut buffer)
+                } else {
+                    break;
+                };
 
+                let line = std::str::from_utf8(&line_bytes)
+                    .context("Non-UTF8 from Ollama")?
+                    .trim();
                 if line.is_empty() {
                     continue;
                 }
 
-                let chunk: StreamChunk = serde_json::from_str(&line)
+                let chunk: StreamChunk = serde_json::from_str(line)
                     .with_context(|| format!("Failed to parse chunk: {}", line))?;
 
                 // Collect thinking tokens — print live in CLI so reasoning
@@ -1081,8 +1094,12 @@ impl OllamaClient {
                     if self.term_output {
                         println!();
                     }
+                    done = true;
                     break;
                 }
+            }
+            if eof {
+                break;
             }
         }
 
@@ -1095,6 +1112,9 @@ impl OllamaClient {
                     "Rescued answer from thinking ({} chars)",
                     rescued.chars().count()
                 );
+                if self.term_output {
+                    println!("{}", rescued);
+                }
                 full_text = rescued;
             }
         }
@@ -1126,19 +1146,34 @@ impl OllamaClient {
         let mut thinking_buf = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut eval_count: Option<u32> = None;
-        let mut buffer = String::new();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut done = false;
 
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk.context("Stream error")?;
-            buffer.push_str(std::str::from_utf8(&bytes).context("Non-UTF8 from Ollama")?);
+        while !done {
+            let next_chunk = stream.next().await;
+            let eof = next_chunk.is_none();
+            if let Some(chunk) = next_chunk {
+                let bytes = chunk.context("Stream error")?;
+                buffer.extend_from_slice(&bytes);
+            }
 
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer = buffer[pos + 1..].to_string();
+            loop {
+                let line_bytes = if let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buffer.drain(..=pos).collect();
+                    line
+                } else if eof && !buffer.is_empty() {
+                    std::mem::take(&mut buffer)
+                } else {
+                    break;
+                };
+
+                let line = std::str::from_utf8(&line_bytes)
+                    .context("Non-UTF8 from Ollama")?
+                    .trim();
                 if line.is_empty() {
                     continue;
                 }
-                let chunk: StreamChunk = serde_json::from_str(&line)
+                let chunk: StreamChunk = serde_json::from_str(line)
                     .with_context(|| format!("Failed to parse chunk: {}", line))?;
 
                 if let Some(ref think) = chunk.message.thinking {
@@ -1162,8 +1197,12 @@ impl OllamaClient {
                     eval_count = chunk.eval_count;
                 }
                 if chunk.done {
+                    done = true;
                     break;
                 }
+            }
+            if eof {
+                break;
             }
         }
 

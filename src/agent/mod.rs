@@ -689,10 +689,17 @@ fn unverified_write_claim(text: &str) -> Option<String> {
             let cand = raw
                 .trim_matches(|c: char| "`'\"()[]{}<>,;:*".contains(c))
                 .trim_end_matches('.');
-            if !cand.starts_with('/') || cand.len() < 2 {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let expanded = if cand == "~" {
+                home
+            } else if let Some(rest) = cand.strip_prefix("~/") {
+                format!("{}/{}", home, rest)
+            } else {
+                cand.to_string()
+            };
+            if !expanded.starts_with('/') || expanded.len() < 2 {
                 continue;
             }
-            let expanded = cand.replace('~', &std::env::var("HOME").unwrap_or_default());
             if std::path::Path::new(&expanded).exists() {
                 continue;
             }
@@ -1179,6 +1186,8 @@ async fn run_voice_session(
             }
             "clear" | "clear memory" => {
                 memory.clear()?;
+                crate::llm::escalation::reset_security_latch();
+                crate::recon::reset_latch();
                 tts::speak("Memory cleared.", &config.voice.mode, config)
                     .await
                     .ok();
@@ -2168,6 +2177,8 @@ async fn run_hybrid(config: &LunaConfig) -> Result<()> {
                     }
                     "clear" => {
                         memory.clear()?;
+                        crate::llm::escalation::reset_security_latch();
+                        crate::recon::reset_latch();
                         println!("Luna: Memory cleared.");
                         continue;
                     }
@@ -2206,6 +2217,58 @@ async fn run_hybrid(config: &LunaConfig) -> Result<()> {
                 )
                 .await;
             }
+
+            // ── Hands-free utterance / idle timer ────────────────────────────
+            Some(hf_text) = async {
+                match handsfree.as_mut() {
+                    Some(hf) => hf.rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if handsfree.is_some() => {
+                let text = hf_text.trim().to_string();
+                if !text.is_empty() && !looks_like_artifact(&text) {
+                    let is_voice = handsfree.as_ref().is_some_and(|hf| hf.voice);
+                    if is_voice && voice_mode_exit_match(&text.to_lowercase()) {
+                        println!(
+                            "  [Voice mode off — listening for \"{}\"]",
+                            config.audio.wake_word
+                        );
+                        tts::speak("Voice mode off.", &config.voice.mode, config)
+                            .await
+                            .ok();
+                        handsfree = None;
+                        continue;
+                    }
+                    if let Some(hf) = handsfree.as_mut() {
+                        hf.last_activity = Instant::now();
+                    }
+                    let input = if is_voice {
+                        crate::audio::capture::strip_wake_word(&text, &config.audio.wake_aliases)
+                            .unwrap_or_else(|| text.clone())
+                    } else {
+                        text.clone()
+                    };
+                    if !input.trim().is_empty() {
+                        println!("  You: {}", input);
+                        answer_input(
+                            &input,
+                            config,
+                            &mut memory,
+                            ReactTiers {
+                                main: &react,
+                                fast: fast_react.as_ref(),
+                                deep: deep_react.as_ref(),
+                                security: security_react.as_ref(),
+                                deep_unrestricted: deep_unrestricted_react.as_ref(),
+                            },
+                            &system_prompt,
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)), if handsfree.is_some() => {}
 
             // ── Wake word fired ──────────────────────────────────────────────
             // The background task detected the wake word and sent the full

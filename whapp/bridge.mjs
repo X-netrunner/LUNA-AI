@@ -62,11 +62,19 @@ function loadConfig() {
   return cfg;
 }
 
+function writePrivateJson(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, filePath);
+}
+
 function saveConfig(patch) {
   let cfg = { port: 7373, token: null, my_phone: null };
   try { cfg = { ...cfg, ...JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) }; } catch {}
   cfg = { ...cfg, ...patch };
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
+  writePrivateJson(CONFIG_PATH, cfg);
   return cfg;
 }
 
@@ -84,21 +92,6 @@ function extractPhone(jid) {
   if (!jid) return null;
   const m = jid.match(/^(\d+)/);
   return m ? m[1] : null;
-}
-
-// Search the aggregated contacts map for a name (case-insensitive substring
-// match). Returns [{ jid, phone, name }] (max 5).
-function resolveContact(contactsMap, name) {
-  if (!contactsMap || !name) return [];
-  const q = name.toLowerCase();
-  return [...contactsMap.values()]
-    .filter((c) => c.name && c.name.toLowerCase().includes(q))
-    .slice(0, 5)
-    .map((c) => ({
-      jid: c.id,
-      phone: extractPhone(c.id),
-      name: c.name,
-    }));
 }
 
 // Baileys expects a pino-style logger (with .child()); quietLogger mimics that
@@ -126,7 +119,7 @@ function loadContacts() {
 
 function persistContacts(contacts) {
   try {
-    fs.writeFileSync(CONTACTS_PATH, JSON.stringify(contacts, null, 2) + '\n');
+    writePrivateJson(CONTACTS_PATH, contacts);
   } catch {}
 }
 
@@ -146,7 +139,7 @@ function loadRecency() {
 
 function persistRecency() {
   try {
-    fs.writeFileSync(RECENCY_PATH, JSON.stringify(recency, null, 2) + '\n');
+    writePrivateJson(RECENCY_PATH, recency);
   } catch {}
 }
 
@@ -243,21 +236,38 @@ function createSocket({ onQr, onOpen, onLoggedOut, onContacts, giveUpAfter = nul
     if (touched) persistRecency();
   }
 
+  let backoffMs = 3000;
+  let stopped = false;
+
+  function scheduleReconnect() {
+    if (stopped) return;
+    const delay = backoffMs;
+    backoffMs = Math.min(backoffMs * 2, 60000);
+    setTimeout(connect, delay);
+  }
+
   async function connect() {
-    if (connecting) return;
+    if (connecting || stopped) return;
     connecting = true;
-    console.log('Connecting to WhatsApp servers…');
-    const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-    // fetchLatestBaileysVersion returns { version: [major, minor, patch], isLatest }
-    const { version } = await fetchLatestBaileysVersion();
-    sock = makeWASocket({
-      auth: state,
-      version,
-      browser: ['Luna', 'Chrome', '23'],
-      syncFullHistory: false,
-      markOnlineOnConnect: false,
-      logger: quietLogger(),
-    });
+    try {
+      console.log('Connecting to WhatsApp servers…');
+      const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+      // fetchLatestBaileysVersion returns { version: [major, minor, patch], isLatest }
+      const { version } = await fetchLatestBaileysVersion();
+      sock = makeWASocket({
+        auth: state,
+        version,
+        browser: ['Luna', 'Chrome', '23'],
+        syncFullHistory: false,
+        markOnlineOnConnect: false,
+        logger: quietLogger(),
+      });
+    } catch (e) {
+      connecting = false;
+      log(`connect error: ${e?.message || e}`);
+      scheduleReconnect();
+      return;
+    }
 
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('contacts.upsert', mergeContacts);
@@ -279,6 +289,7 @@ function createSocket({ onQr, onOpen, onLoggedOut, onContacts, giveUpAfter = nul
       if (qr && onQr) onQr(qr);
       if (connection === 'open') {
         failures = 0;
+        backoffMs = 3000;
         log('connected');
         // Persist the logged-in user's phone so Luna can resolve 'myself' later.
         const phone = extractPhone(sock?.user?.id);
@@ -308,13 +319,20 @@ function createSocket({ onQr, onOpen, onLoggedOut, onContacts, giveUpAfter = nul
             process.exit(1);
           }
         }
-        setTimeout(connect, 3000); // reconnect after a pause
+        scheduleReconnect();
       }
     });
   }
 
   connect();
-  return { get: () => sock, contacts: () => contacts };
+  return {
+    get: () => sock,
+    contacts: () => contacts,
+    close: () => {
+      stopped = true;
+      try { sock?.end?.(); } catch {}
+    },
+  };
 }
 
 // ── HTTP API ──────────────────────────────────────────────────────────────────
@@ -327,23 +345,30 @@ function startHttp({ get: getSocket, contacts: getContacts }, cfg) {
     };
     const auth = req.headers.authorization || '';
     const provided = auth.replace(/^Bearer\s+/i, '');
+    const providedBuf = Buffer.from(provided);
+    const expectedBuf = typeof cfg.token === 'string' ? Buffer.from(cfg.token) : null;
     const okToken =
-      typeof cfg.token === 'string' &&
-      provided.length > 0 &&
-      crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(cfg.token));
+      expectedBuf !== null &&
+      providedBuf.length > 0 &&
+      providedBuf.length === expectedBuf.length &&
+      crypto.timingSafeEqual(providedBuf, expectedBuf);
 
-    if (req.url === '/health' && req.method === 'GET') {
+    const url = new URL(req.url || '/', 'http://localhost');
+
+    if (url.pathname === '/health' && req.method === 'GET') {
       const sock = getSocket();
       return send(200, {
         ok: true,
         connected: !!sock?.user,
         loggedIn: !!sock?.user,
         port: cfg.port,
-        my_phone: cfg.my_phone || null,
+        ...(okToken ? { my_phone: cfg.my_phone || null } : {}),
       });
     }
 
-    if (req.url === '/me' && req.method === 'GET') {
+    if (!okToken) return send(401, { ok: false, error: 'unauthorized' });
+
+    if (url.pathname === '/me' && req.method === 'GET') {
       const sock = getSocket();
       if (!sock?.user) return send(503, { ok: false, error: 'bridge not linked' });
       return send(200, {
@@ -354,12 +379,11 @@ function startHttp({ get: getSocket, contacts: getContacts }, cfg) {
       });
     }
 
-    if (!okToken) return send(401, { ok: false, error: 'unauthorized' });
-
-    if (req.url.startsWith('/resolve') && req.method === 'GET') {
+    if (url.pathname === '/resolve' && req.method === 'GET') {
       const sock = getSocket();
       if (!sock?.user) return send(503, { ok: false, error: 'bridge not linked' });
-      const name = new URL(req.url, 'http://localhost').searchParams.get('name') || '';
+      const name = url.searchParams.get('name') || '';
+      if (!name.trim()) return send(400, { ok: false, error: 'name query parameter is required' });
       const contactsMap = getContacts();
       if (contactsMap.size === 0) {
         return send(404, {
@@ -444,9 +468,18 @@ function startHttp({ get: getSocket, contacts: getContacts }, cfg) {
       return send(200, { ok: true, contacts: list, total: list.length });
     }
 
-    if (req.url === '/send' && req.method === 'POST') {
-      let body = '';
-      for await (const chunk of req) body += chunk;
+    if (url.pathname === '/send' && req.method === 'POST') {
+      const MAX_BODY_BYTES = 1024 * 1024;
+      let total = 0;
+      const chunks = [];
+      for await (const chunk of req) {
+        total += chunk.length;
+        if (total > MAX_BODY_BYTES) {
+          return send(413, { ok: false, error: 'request body too large' });
+        }
+        chunks.push(chunk);
+      }
+      const body = Buffer.concat(chunks).toString('utf8');
       let parsed;
       try { parsed = JSON.parse(body || '{}'); } catch { return send(400, { ok: false, error: 'invalid JSON' }); }
       const sock = getSocket();
@@ -479,6 +512,7 @@ function startHttp({ get: getSocket, contacts: getContacts }, cfg) {
   });
 
   server.listen(cfg.port, '127.0.0.1', () => log(`listening on 127.0.0.1:${cfg.port}`));
+  return server;
 }
 
 // ── Subcommands ───────────────────────────────────────────────────────────────
@@ -510,7 +544,14 @@ if (cmd === 'link') {
     onLoggedOut: () => console.log('\nLogged out — a fresh QR will appear, rescan to relink.\n'),
     onContacts: (n) => log(`contacts indexed: ${n}`),
   });
-  startHttp(ctx, cfg);
+  const server = startHttp(ctx, cfg);
+  const shutdown = () => {
+    ctx.close();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
   console.log(`Luna WhatsApp bridge listening on 127.0.0.1:${cfg.port} (health: /health)`);
 } else if (cmd === 'status') {
   const cfg = loadConfig();

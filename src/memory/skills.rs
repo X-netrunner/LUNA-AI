@@ -325,7 +325,15 @@ pub async fn recall_top<'a>(
             category: "skill".into(),
         })
         .collect();
-    match crate::memory::recall::relevant_facts(base_url, embedding_model, query, &shims, k).await {
+    match crate::memory::recall::relevant_facts_in(
+        "skill_embeddings.json",
+        base_url,
+        embedding_model,
+        query,
+        &shims,
+        k,
+    )
+    .await {
         Some(recalled) => recalled
             .into_iter()
             .filter_map(|f| {

@@ -51,42 +51,45 @@ pub async fn synthesize_to_file(text: &str, config: &crate::config::LunaConfig) 
 
     let out = out_path.clone();
 
-    // Text is injected via env var LUNA_TTS_TEXT — never interpolated into the
-    // script string. This means apostrophes, quotes, backslashes, and every
-    // other special character work correctly without any escaping.
-    let script = format!(
-        r#"
-import os, sys
+    // All dynamic inputs are passed via env vars — never interpolated into the
+    // Python source string.
+    let script = r#"
+import os
 from kokoro_onnx import Kokoro
 import soundfile as sf
-# Use the GPU when onnxruntime has a GPU provider (onnxruntime-gpu / ROCm),
-# otherwise the CPU. Falls back to the plain constructor on older kokoro-onnx.
+model = os.environ['LUNA_TTS_MODEL']
+voices_bin = os.environ['LUNA_TTS_VOICES']
+voice = os.environ['LUNA_TTS_VOICE']
+out_path = os.environ['LUNA_TTS_OUT']
+text = os.environ['LUNA_TTS_TEXT']
 try:
     import onnxruntime as ort
     avail = ort.get_available_providers()
     providers = [p for p in ('CUDAExecutionProvider', 'ROCMExecutionProvider') if p in avail] + ['CPUExecutionProvider']
-    sess = ort.InferenceSession('{model}', providers=providers)
-    kokoro = Kokoro.from_session(sess, '{voices_bin}')
+    sess = ort.InferenceSession(model, providers=providers)
+    kokoro = Kokoro.from_session(sess, voices_bin)
 except Exception:
-    kokoro = Kokoro('{model}', '{voices_bin}')
-text = os.environ['LUNA_TTS_TEXT']
-samples, sr = kokoro.create(text, voice='{voice}', speed=1.0, lang='en-us')
-sf.write('{out}', samples, sr)
-"#
-    );
+    kokoro = Kokoro(model, voices_bin)
+samples, sr = kokoro.create(text, voice=voice, speed=1.0, lang='en-us')
+sf.write(out_path, samples, sr)
+"#;
 
-    let status = tokio::process::Command::new(&python)
+    let output = tokio::process::Command::new(&python)
         .arg("-c")
-        .arg(&script)
-        .env("LUNA_TTS_TEXT", text) // ← safe: env vars handle any character
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .status()
+        .arg(script)
+        .env("LUNA_TTS_TEXT", text)
+        .env("LUNA_TTS_MODEL", model)
+        .env("LUNA_TTS_VOICES", &voices_bin)
+        .env("LUNA_TTS_VOICE", voice)
+        .env("LUNA_TTS_OUT", &out)
+        .stdin(Stdio::null())
+        .output()
         .await
         .context("Failed to spawn python kokoro")?;
 
-    if !status.success() {
-        anyhow::bail!("Kokoro TTS failed");
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("Kokoro TTS failed: {}", err.trim());
     }
 
     Ok(out_path)

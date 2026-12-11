@@ -47,27 +47,35 @@ async fn probe(cmd: &str) -> bool {
 
 // ── Public actions ───────────────────────────────────────────────────────────
 
+fn shell_quote(s: impl AsRef<str>) -> String {
+    format!("'{}'", s.as_ref().replace('\'', "'\\''"))
+}
+
 pub async fn status(cfg: &SysmodeConfig) -> Result<String> {
-    run(&format!("{} status", bin_name(cfg)), None).await
+    run(&format!("{} status", shell_quote(bin_name(cfg))), None).await
 }
 
 pub async fn logs(cfg: &SysmodeConfig) -> Result<String> {
-    run(&format!("{} logs", bin_name(cfg)), None).await
+    run(&format!("{} logs", shell_quote(bin_name(cfg))), None).await
 }
 
 pub async fn verify(cfg: &SysmodeConfig) -> Result<String> {
-    run(&format!("{} verify", bin_name(cfg)), None).await
+    run(&format!("{} verify", shell_quote(bin_name(cfg))), None).await
 }
 
 pub async fn doctor(cfg: &SysmodeConfig) -> Result<String> {
-    run(&format!("{} doctor", bin_name(cfg)), None).await
+    run(&format!("{} doctor", shell_quote(bin_name(cfg))), None).await
 }
 
 pub async fn dossier(cfg: &SysmodeConfig, ip: Option<&str>) -> Result<String> {
     if let Some(target_ip) = ip {
-        run(&format!("{} dossier {}", bin_name(cfg), target_ip), None).await
+        let trimmed = target_ip.trim();
+        let _: std::net::IpAddr = trimmed
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid IP address for sysmode dossier: '{}'", trimmed))?;
+        run(&format!("{} dossier {}", shell_quote(bin_name(cfg)), trimmed), None).await
     } else {
-        run(&format!("{} dossier", bin_name(cfg)), None).await
+        run(&format!("{} dossier", shell_quote(bin_name(cfg))), None).await
     }
 }
 
@@ -78,7 +86,7 @@ pub async fn reapply(cfg: &SysmodeConfig, sudo_pass: Option<&str>) -> Result<Str
              Luna can re-run the sysmode profile as root."
         );
     }
-    run(&format!("sudo {} reapply", bin_name(cfg)), sudo_pass).await
+    run(&format!("sudo {} reapply", shell_quote(bin_name(cfg))), sudo_pass).await
 }
 
 pub async fn switch_mode(
@@ -97,7 +105,7 @@ pub async fn switch_mode(
              Luna can switch the system hardening profile."
         );
     }
-    let mut cmd = format!("sudo {} {}", bin_name(cfg), m);
+    let mut cmd = format!("sudo {} {}", shell_quote(bin_name(cfg)), m);
     if m == "stealth" {
         match hotspot {
             Some(true) => cmd.push_str(" --hotspot"),
@@ -111,7 +119,7 @@ pub async fn switch_mode(
 // ── Health check — the self-aware part ───────────────────────────────────────
 
 pub async fn health_check(cfg: &SysmodeConfig) -> Result<String> {
-    let bin = bin_name(cfg);
+    let bin = shell_quote(bin_name(cfg));
     let mut out: Vec<String> = Vec::new();
 
     // 1. Full status output (no root needed)

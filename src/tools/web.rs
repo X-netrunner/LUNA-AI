@@ -42,37 +42,28 @@ async fn search_tavily(query: &str, api_key: Option<&str>) -> Result<String> {
         "search_depth": "basic",
         "include_answer": true,
     });
-    let body_str = body.to_string();
-    let auth_header = match api_key {
-        Some(key) => format!("Authorization: Bearer {}", key),
-        None => "X-Tavily-Access-Mode: keyless".to_string(),
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .context("Failed to build HTTP client")?;
+    let mut req = client
+        .post("https://api.tavily.com/search")
+        .header("Content-Type", "application/json");
+    req = match api_key {
+        Some(key) => req.header("Authorization", format!("Bearer {}", key)),
+        None => req.header("X-Tavily-Access-Mode", "keyless"),
     };
-
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("curl")
-            .args([
-                "-s",
-                "--max-time",
-                "15",
-                "-H",
-                "Content-Type: application/json",
-                "-H",
-                &auth_header,
-                "-d",
-                &body_str,
-                "https://api.tavily.com/search",
-            ])
-            .output()
-            .context("curl not found")
-    })
-    .await
-    .context("spawn_blocking panicked")??;
-
-    if !output.status.success() {
-        anyhow::bail!("Tavily curl failed: {:?}", output.status.code());
+    let http_resp = req
+        .json(&body)
+        .send()
+        .await
+        .context("Tavily request failed")?;
+    if !http_resp.status().is_success() {
+        anyhow::bail!("Tavily HTTP {}", http_resp.status());
     }
-
-    let resp: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&output.stdout))
+    let resp: serde_json::Value = http_resp
+        .json()
+        .await
         .context("Failed to parse Tavily response")?;
 
     if let Some(err) = resp.get("error") {
@@ -128,31 +119,24 @@ async fn search_gemini(query: &str, api_key: &str) -> Result<String> {
         }
     });
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={}",
-        api_key
-    );
-    let body_str = body.to_string();
-
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("curl")
-            .args([
-                "-s",
-                "--max-time",
-                "15",
-                "-H",
-                "Content-Type: application/json",
-                "-d",
-                &body_str,
-                &url,
-            ])
-            .output()
-            .context("curl not found")
-    })
-    .await
-    .context("spawn_blocking panicked")??;
-
-    let resp: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&output.stdout))
+    let url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .context("Failed to build HTTP client")?;
+    let http_resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send()
+        .await
+        .context("Gemini request failed")?;
+    let resp_text = http_resp
+        .text()
+        .await
+        .context("Failed to read Gemini response")?;
+    let resp: serde_json::Value = serde_json::from_str(&resp_text)
         .context("Failed to parse Gemini response")?;
 
     if let Some(err) = resp.get("error") {
@@ -267,11 +251,15 @@ fn parse_ddg_response(body: &str, query: &str) -> Result<String> {
 }
 
 fn urlencoding(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
-            ' ' => "+".to_string(),
-            c => format!("%{:02X}", c as u32),
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }

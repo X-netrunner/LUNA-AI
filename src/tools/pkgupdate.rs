@@ -95,17 +95,13 @@ fn which(bin: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-/// sudo shim so every `sudo` inside the command is non-interactive.
-fn sudo_shim(sudo_pass: Option<&str>) -> String {
-    match sudo_pass {
-        Some(p) => {
-            let safe = p.replace('\'', "'\\''");
-            format!(
-                "sudo() {{ echo '{}' | command sudo -S -p '' \"$@\"; }};",
-                safe
-            )
-        }
-        None => String::new(),
+/// sudo shim so every `sudo` inside the command reads `LUNA_SUDO_PASS` from
+/// the environment without putting the password in `bash -c` argv.
+fn sudo_shim(sudo_pass: Option<&str>) -> &'static str {
+    if sudo_pass.is_some() {
+        "sudo() { printf '%s\\n' \"$LUNA_SUDO_PASS\" | command sudo -S -p '' \"$@\"; };"
+    } else {
+        ""
     }
 }
 
@@ -144,14 +140,7 @@ pub async fn check() -> Result<String> {
         msg.push_str(&format!("  {} {} -> {}\n", p.name, p.old, p.new));
     }
 
-    msg.push_str(&format!(
-        "\nTo apply (full sync, AUR rebuilt), run:\n  system_update {{ action: \"apply\"{}}}",
-        if breaking.is_empty() {
-            String::new()
-        } else {
-            ", confirm_breaking: true".to_string()
-        }
-    ));
+    msg.push_str("\nTo apply (full sync, AUR rebuilt), run:\n  system_update { action: \"apply\" }");
     if !breaking.is_empty() {
         msg.push_str(
             "\nNote: breaking changes are present. Read the Arch news first, and only \
@@ -216,7 +205,11 @@ pub async fn apply(sudo_pass: Option<&str>, allow_apply: bool) -> Result<String>
     } else {
         "pacman"
     };
-    let cmd = format!("{} {} -Syu --noconfirm", shim, helper);
+    let cmd = if helper == "pacman" {
+        format!("{} sudo pacman -Syu --noconfirm", shim)
+    } else {
+        format!("{} {} -Syu --noconfirm", shim, helper)
+    };
     tracing::info!("pkgupdate: applying full sync via {}", helper);
 
     let out = crate::tools::shell::run_command(&cmd, sudo_pass)

@@ -245,7 +245,11 @@ fn record_blocking(wav_path: &str, sample_rate: u32, silence_ms: u64) -> Result<
 
     let baseline_rms = {
         let buf = baseline_buf.lock().unwrap();
-        (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt()
+        if buf.is_empty() {
+            0.0
+        } else {
+            (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt()
+        }
     };
 
     // 3x ambient = speech; floor at 0.02 so dead-quiet rooms still work
@@ -274,6 +278,9 @@ fn record_blocking(wav_path: &str, sample_rate: u32, silence_ms: u64) -> Result<
         .build_input_stream(
             &config,
             move |data: &[f32], _| {
+                if data.is_empty() {
+                    return;
+                }
                 let rms = (data.iter().map(|s| s * s).sum::<f32>() / data.len() as f32).sqrt();
                 let loud = rms > speech_threshold;
 

@@ -128,6 +128,7 @@ async fn run_cleanup(config: &LunaConfig, sudo: Option<&str>) -> CleanupResult {
         actions: Vec::new(),
     };
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let safe_home = home.replace('\'', "'\\''");
 
     let before_pacman = size_of("/var/cache/pacman/pkg").await;
     let before_cache = size_of(&format!("{}/.cache", home)).await;
@@ -136,12 +137,10 @@ async fn run_cleanup(config: &LunaConfig, sudo: Option<&str>) -> CleanupResult {
     // 1. pacman cache — official paccache tool keeps N versions
     if let Some(pass) = sudo {
         let keep = config.daemon.pacman_cache_keep;
-        let cmd = format!(
-            "echo '{}' | sudo -S paccache -rk{} >/dev/null 2>&1; \
-             echo '{}' | sudo -S paccache -ruk0 >/dev/null 2>&1",
-            pass, keep, pass
-        );
-        if sh(&cmd).await.is_ok() {
+        let rk_arg = format!("-rk{}", keep);
+        let ok1 = sudo_run(pass, &["paccache", &rk_arg]).await.is_ok();
+        let ok2 = sudo_run(pass, &["paccache", "-ruk0"]).await.is_ok();
+        if ok1 || ok2 {
             let after = size_of("/var/cache/pacman/pkg").await;
             if before_pacman > after {
                 result
@@ -158,7 +157,7 @@ async fn run_cleanup(config: &LunaConfig, sudo: Option<&str>) -> CleanupResult {
     let days = config.daemon.cache_max_age_days;
     let _ = sh(&format!(
         "find '{}/.cache' -type f -mtime +{} -delete 2>/dev/null",
-        home, days
+        safe_home, days
     ))
     .await;
     let after_cache = size_of(&format!("{}/.cache", home)).await;
@@ -176,7 +175,7 @@ async fn run_cleanup(config: &LunaConfig, sudo: Option<&str>) -> CleanupResult {
         "find '{}/.local/share/Trash/files' -mindepth 1 -mtime +{} \
          -exec rm -rf {{}} + 2>/dev/null; \
          find '{}/.local/share/Trash/info' -name '*.trashinfo' -mtime +{} -delete 2>/dev/null",
-        home, tdays, home, tdays
+        safe_home, tdays, safe_home, tdays
     ))
     .await;
     let after_trash = size_of(&format!("{}/.local/share/Trash", home)).await;
@@ -190,13 +189,12 @@ async fn run_cleanup(config: &LunaConfig, sudo: Option<&str>) -> CleanupResult {
     // 4. journal vacuum — system logs (needs sudo)
     if let Some(pass) = sudo {
         let days = config.daemon.journal_vacuum_days;
-        let cmd = format!(
-            "echo '{}' | sudo -S journalctl --vacuum-time={}d 2>&1 | tail -1",
-            pass, days
-        );
-        if let Ok(out) = sh(&cmd).await {
-            if !out.trim().is_empty() && !out.contains("No files") {
-                result.actions.push(format!("journals: {}", out.trim()));
+        let vac_arg = format!("--vacuum-time={}d", days);
+        if let Ok(out) = sudo_run(pass, &["journalctl", &vac_arg]).await {
+            if let Some(last) = out.lines().last().map(str::trim) {
+                if !last.is_empty() && !last.contains("No files") {
+                    result.actions.push(format!("journals: {}", last));
+                }
             }
         }
     }
@@ -344,4 +342,25 @@ pub(crate) async fn orphans_cycle(config: &LunaConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn sudo_run(pass: &str, args: &[&str]) -> Result<String> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("sudo")
+        .arg("-S")
+        .arg("-p")
+        .arg("")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{}\n", pass).as_bytes()).await;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }

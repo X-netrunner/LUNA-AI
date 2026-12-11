@@ -4,6 +4,8 @@
 # Config with sensitive data — user creates their own
 # DO NOT commit luna.toml (contains sudo password)
 # Users should copy luna.toml.example and edit it
+luna.toml
+secrets.toml
 
 # Logs
 *.log

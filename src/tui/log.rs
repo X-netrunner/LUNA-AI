@@ -201,23 +201,24 @@ impl Write for BufferWriter {
         let log = self.log.clone();
         let capacity = self.capacity;
 
-        let mut complete: Option<String> = None;
+        let mut lines = Vec::new();
         while let Some(pos) = pending.find('\n') {
             let line = pending[..pos].trim_end().to_string();
             pending.drain(..=pos);
-            if line.is_empty() {
-                continue;
+            if !line.is_empty() {
+                lines.push(line);
             }
-            complete = Some(line);
         }
         drop(pending); // release lock before touching the log mutex
 
-        if let Some(line) = complete {
+        if !lines.is_empty() {
             if let Ok(mut inner) = log.lock() {
-                if inner.len() >= capacity {
-                    inner.pop_front();
+                for line in lines {
+                    if inner.len() >= capacity {
+                        inner.pop_front();
+                    }
+                    inner.push_back(line);
                 }
-                inner.push_back(line);
             }
         }
         Ok(buf.len())

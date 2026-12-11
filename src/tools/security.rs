@@ -197,14 +197,14 @@ pub async fn dns_lookup(target: &str, mode: &str, sudo_pass: Option<&str>) -> Re
     let safe_target = sanitize_target(target);
 
     let cmd = match mode {
-        "dns" => format!("timeout 15 dig +short '{}' ANY 2>&1", safe_target),
+        "dns" => format!("timeout 15 dig +short -- '{}' ANY 2>&1", safe_target),
         "reverse" => format!("timeout 15 dig +short -x '{}' 2>&1", safe_target),
         "whois" => format!(
-            "set -o pipefail; timeout 20 whois '{}' 2>&1 | sed -n '1,60p'",
+            "set -o pipefail; timeout 20 whois -- '{}' 2>&1 | sed -n '1,60p'",
             safe_target
         ),
-        "mx" => format!("timeout 15 dig +short '{}' MX 2>&1", safe_target),
-        _ => format!("timeout 15 dig +short '{}' 2>&1", safe_target),
+        "mx" => format!("timeout 15 dig +short -- '{}' MX 2>&1", safe_target),
+        _ => format!("timeout 15 dig +short -- '{}' 2>&1", safe_target),
     };
 
     let result = shell::run_command(&cmd, sudo_pass).await?;
@@ -248,24 +248,23 @@ pub async fn inspect_headers(
     sudo_pass: Option<&str>,
     allowlist: &[String],
 ) -> Result<String> {
-    let clean = target
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
-    let host = clean
-        .split('/')
-        .next()
-        .unwrap_or(clean)
-        .split(':')
-        .next()
-        .unwrap_or(clean);
-    ensure_scan_target_allowed(host, allowlist)?;
-    let safe_target = if target.starts_with("http://") || target.starts_with("https://") {
-        target.replace('\'', "'\\''")
+    let url_str = if target.starts_with("http://") || target.starts_with("https://") {
+        target.to_string()
     } else {
-        format!("http://{}", target.replace('\'', "'\\''"))
+        format!("http://{}", target)
     };
+    let parsed = reqwest::Url::parse(&url_str)
+        .map_err(|e| anyhow::anyhow!("Invalid URL/target for inspect_headers '{}': {}", target, e))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        anyhow::bail!("Unsupported scheme '{}' in inspect_headers", parsed.scheme());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Missing host in inspect_headers target"))?;
+    ensure_scan_target_allowed(host, allowlist)?;
+    let safe_target = url_str.replace('\'', "'\\''");
     let cmd = format!(
-        "set -o pipefail; timeout 15 curl -sIL -k -m 10 '{safe_target}' 2>&1 | grep -iE '^(HTTP/|strict-transport|content-security|x-frame|x-content|set-cookie|access-control|server)' | head -n 40"
+        "set -o pipefail; timeout 15 curl -sI -m 10 '{safe_target}' 2>&1 | grep -iE '^(HTTP/|strict-transport|content-security|x-frame|x-content|set-cookie|access-control|server)' | head -n 40"
     );
     let result = shell::run_command(&cmd, sudo_pass).await?;
     check_command_result(&result)?;

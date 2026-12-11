@@ -182,14 +182,24 @@ impl ConfigState {
         }
     }
 
+    fn snap_col(&self, row: usize, col: usize) -> usize {
+        let Some(line) = self.lines.get(row) else {
+            return 0;
+        };
+        let mut c = col.min(line.len());
+        while c > 0 && !line.is_char_boundary(c) {
+            c -= 1;
+        }
+        c
+    }
+
     pub fn insert_char(&mut self, c: char) {
         if self.lines.is_empty() {
             self.lines.push(String::new());
         }
-        let line = &mut self.lines[self.cursor_row];
-        let col = self.cursor_col.min(line.len());
-        line.insert(col, c);
-        self.cursor_col = col + 1;
+        let col = self.snap_col(self.cursor_row, self.cursor_col);
+        self.lines[self.cursor_row].insert(col, c);
+        self.cursor_col = col + c.len_utf8();
         self.modified = true;
     }
 
@@ -197,12 +207,14 @@ impl ConfigState {
         if self.lines.is_empty() {
             return;
         }
-        if self.cursor_col > 0 {
+        let col = self.snap_col(self.cursor_row, self.cursor_col);
+        if col > 0 {
             let line = &mut self.lines[self.cursor_row];
-            let col = self.cursor_col.min(line.len());
-            line.remove(col - 1);
-            self.cursor_col = col - 1;
-            self.modified = true;
+            if let Some((prev_idx, _)) = line[..col].char_indices().next_back() {
+                line.remove(prev_idx);
+                self.cursor_col = prev_idx;
+                self.modified = true;
+            }
         } else if self.cursor_row > 0 {
             let current = self.lines.remove(self.cursor_row);
             self.cursor_row -= 1;
@@ -217,9 +229,8 @@ impl ConfigState {
         if self.lines.is_empty() {
             self.lines.push(String::new());
         }
-        let line = &self.lines[self.cursor_row];
-        let col = self.cursor_col.min(line.len());
-        let remainder = line[col..].to_string();
+        let col = self.snap_col(self.cursor_row, self.cursor_col);
+        let remainder = self.lines[self.cursor_row][col..].to_string();
         self.lines[self.cursor_row].truncate(col);
         self.cursor_row += 1;
         self.lines.insert(self.cursor_row, remainder);
@@ -230,20 +241,23 @@ impl ConfigState {
     pub fn move_up(&mut self) {
         if self.cursor_row > 0 {
             self.cursor_row -= 1;
-            self.cursor_col = self.cursor_col.min(self.lines[self.cursor_row].len());
+            self.cursor_col = self.snap_col(self.cursor_row, self.cursor_col);
         }
     }
 
     pub fn move_down(&mut self) {
         if self.cursor_row + 1 < self.lines.len() {
             self.cursor_row += 1;
-            self.cursor_col = self.cursor_col.min(self.lines[self.cursor_row].len());
+            self.cursor_col = self.snap_col(self.cursor_row, self.cursor_col);
         }
     }
 
     pub fn move_left(&mut self) {
-        if self.cursor_col > 0 {
-            self.cursor_col -= 1;
+        let col = self.snap_col(self.cursor_row, self.cursor_col);
+        if col > 0 {
+            if let Some((prev_idx, _)) = self.lines[self.cursor_row][..col].char_indices().next_back() {
+                self.cursor_col = prev_idx;
+            }
         } else if self.cursor_row > 0 {
             self.cursor_row -= 1;
             self.cursor_col = self.lines[self.cursor_row].len();
@@ -251,13 +265,16 @@ impl ConfigState {
     }
 
     pub fn move_right(&mut self) {
+        let col = self.snap_col(self.cursor_row, self.cursor_col);
         let line_len = self
             .lines
             .get(self.cursor_row)
             .map(|l| l.len())
             .unwrap_or(0);
-        if self.cursor_col < line_len {
-            self.cursor_col += 1;
+        if col < line_len {
+            if let Some(ch) = self.lines[self.cursor_row][col..].chars().next() {
+                self.cursor_col = col + ch.len_utf8();
+            }
         } else if self.cursor_row + 1 < self.lines.len() {
             self.cursor_row += 1;
             self.cursor_col = 0;
@@ -268,9 +285,11 @@ impl ConfigState {
         if self.lines.is_empty() {
             return;
         }
+        let col = self.snap_col(self.cursor_row, self.cursor_col);
         let line_len = self.lines[self.cursor_row].len();
-        if self.cursor_col < line_len {
-            self.lines[self.cursor_row].remove(self.cursor_col);
+        if col < line_len {
+            self.lines[self.cursor_row].remove(col);
+            self.cursor_col = col;
             self.modified = true;
         } else if self.cursor_row + 1 < self.lines.len() {
             let next_line = self.lines.remove(self.cursor_row + 1);
@@ -1881,11 +1900,17 @@ impl TuiApp {
                         return;
                     }
                     if lower.starts_with("/log ") || lower.starts_with("/debug log ") {
-                        let msg_text = if lower.starts_with("/log ") {
-                            trimmed[5..].trim()
-                        } else {
-                            trimmed[11..].trim()
-                        };
+                        let msg_text = trimmed
+                            .split_once(' ')
+                            .map(|(_, rest)| {
+                                if lower.starts_with("/debug log ") {
+                                    rest.trim_start().split_once(' ').map(|(_, r)| r).unwrap_or("")
+                                } else {
+                                    rest
+                                }
+                            })
+                            .unwrap_or("")
+                            .trim();
                         tracing::info!("[DEBUG USER] {}", msg_text);
                         self.messages.push(Msg {
                             role: "assistant".into(),
@@ -1943,24 +1968,34 @@ impl TuiApp {
                 }
             }
             (_, KeyCode::Backspace) => {
-                if self.cursor_pos > 0 {
-                    self.input.remove(self.cursor_pos - 1);
-                    self.cursor_pos -= 1;
+                let pos = self.cursor_pos.min(self.input.len());
+                if pos > 0 {
+                    if let Some((prev_idx, _)) = self.input[..pos].char_indices().next_back() {
+                        self.input.remove(prev_idx);
+                        self.cursor_pos = prev_idx;
+                    }
                 }
             }
             (_, KeyCode::Delete) => {
-                if self.cursor_pos < self.input.len() {
-                    self.input.remove(self.cursor_pos);
+                let pos = self.cursor_pos.min(self.input.len());
+                if pos < self.input.len() && self.input.is_char_boundary(pos) {
+                    self.input.remove(pos);
                 }
             }
             (_, KeyCode::Left) => {
-                if self.cursor_pos > 0 {
-                    self.cursor_pos -= 1;
+                let pos = self.cursor_pos.min(self.input.len());
+                if pos > 0 {
+                    if let Some((prev_idx, _)) = self.input[..pos].char_indices().next_back() {
+                        self.cursor_pos = prev_idx;
+                    }
                 }
             }
             (_, KeyCode::Right) => {
-                if self.cursor_pos < self.input.len() {
-                    self.cursor_pos += 1;
+                let pos = self.cursor_pos.min(self.input.len());
+                if pos < self.input.len() {
+                    if let Some(ch) = self.input[pos..].chars().next() {
+                        self.cursor_pos = pos + ch.len_utf8();
+                    }
                 }
             }
             (_, KeyCode::Home) => self.cursor_pos = 0,
@@ -1990,8 +2025,9 @@ impl TuiApp {
                 Focus::Debug => self.debug_scroll = self.debug_scroll.saturating_sub(10),
             },
             (_, KeyCode::Char(c)) => {
-                self.input.insert(self.cursor_pos, c);
-                self.cursor_pos += 1;
+                let pos = self.cursor_pos.min(self.input.len());
+                self.input.insert(pos, c);
+                self.cursor_pos = pos + c.len_utf8();
             }
             _ => {}
         }

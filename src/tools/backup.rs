@@ -75,8 +75,10 @@ async fn mountpoint(path: &str) -> bool {
 
 async fn latest_snapshot() -> Option<String> {
     let root = format!("{}/arch-backup", MNT);
-    let out =
-        crate::tools::shell::run_command(&format!("ls -1dt {}/ 2>/dev/null | head -1", root), None)
+    let out = crate::tools::shell::run_command(
+        &format!("ls -1dt {}/* 2>/dev/null | head -1", root),
+        None,
+    )
             .await
             .ok()?;
     let name = out.stdout.trim();

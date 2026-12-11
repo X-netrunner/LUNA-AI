@@ -630,10 +630,11 @@ pub fn extract_all_blocks(answer: &str) -> Vec<RawBlock> {
         let lang = tail[..info_end].trim().to_ascii_lowercase();
 
         let mut body_start = after + info_end;
-        while body_start < answer.len()
-            && answer[body_start..].starts_with(|c: char| c.is_whitespace())
-        {
-            body_start += 1;
+        while let Some(c) = answer[body_start..].chars().next() {
+            if !c.is_whitespace() {
+                break;
+            }
+            body_start += c.len_utf8();
         }
 
         let push = |out: &mut Vec<RawBlock>,

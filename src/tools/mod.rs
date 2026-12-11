@@ -54,7 +54,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                 name: "run_shell".into(),
                 description: "Run ANY bash command. Use for: launching apps (append &), \
                               installing packages, file operations, system queries, anything. \
-                              For pacman installs use: echo '1' | sudo pacman -S <pkg> --noconfirm \
+                              For pacman installs use: sudo pacman -S <pkg> --noconfirm \
                               For paru/yay installs use: paru -S <pkg> --noconfirm \
                               ALWAYS use this tool — never describe commands in text.".into(),
                 parameters: json!({
@@ -62,7 +62,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                     "properties": {
                         "command": {
                             "type": "string",
-                            "description": "Bash command to run. Examples: 'kitty &', 'echo 1 | sudo pacman -S htop --noconfirm', 'ls ~'"
+                            "description": "Bash command to run. Examples: 'kitty &', 'sudo pacman -S htop --noconfirm', 'ls ~'"
                         }
                     },
                     "required": ["command"]
@@ -1536,7 +1536,11 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
     // cannot forget to.
     let args = &normalise_tool_args(&tool_call.function.arguments);
 
-    tracing::info!("Executing tool: {} with args: {}", name, args);
+    let arg_keys: Vec<&str> = args
+        .as_object()
+        .map(|m| m.keys().map(|k| k.as_str()).collect())
+        .unwrap_or_default();
+    tracing::info!("Executing tool: {} (args: {:?})", name, arg_keys);
 
     // ── Human gate on real-world actions ────────────────────────────────────
     // Placed here, at the single dispatch chokepoint, so no individual tool arm
@@ -1681,19 +1685,33 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
         "find_file" => {
             let name = args["name"].as_str().unwrap_or("*");
             let path = args["search_path"].as_str().unwrap_or("~");
-            let expanded = path.replace('~', &std::env::var("HOME").unwrap_or_default());
-            let result = shell::run_command(
-                &format!(
-                    "find -L '{}' -name '{}' 2>/dev/null | head -10",
-                    expanded, name
-                ),
-                sudo_pass,
+            let home = std::env::var("HOME").unwrap_or_default();
+            let expanded = if path == "~" {
+                home
+            } else if let Some(rest) = path.strip_prefix("~/") {
+                format!("{}/{}", home, rest)
+            } else {
+                path.to_string()
+            };
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                tokio::process::Command::new("find")
+                    .args(["-L", &expanded, "-name", name])
+                    .stdin(std::process::Stdio::null())
+                    .output(),
             )
-            .await?;
-            if result.stdout.trim().is_empty() {
+            .await
+            .context("find_file timed out after 15s")?
+            .context("Failed to spawn find")?;
+            let lines: Vec<&str> = std::str::from_utf8(&output.stdout)
+                .unwrap_or("")
+                .lines()
+                .take(10)
+                .collect();
+            if lines.is_empty() {
                 Ok(format!("'{}' not found", name))
             } else {
-                Ok(result.stdout.trim().to_string())
+                Ok(lines.join("\n"))
             }
         }
 
@@ -1745,7 +1763,7 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
                     "No path provided for analyze_pcap. Pass path=<pcap_path>".to_string(),
                 )));
             }
-            security::analyze_pcap(path, mode, sudo_pass).await
+            security::analyze_pcap(path, mode, None).await
         }
 
         "decode_payload" => {
@@ -1755,7 +1773,7 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
                 .or_else(|| args["text"].as_str())
                 .unwrap_or("");
             let encoding = args["encoding"].as_str().unwrap_or("auto");
-            security::decode_payload(data, encoding, sudo_pass).await
+            security::decode_payload(data, encoding, None).await
         }
 
         "hash_file" => {
@@ -1770,7 +1788,7 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
                     "No path provided for hash_file. Pass path=<file_path>".to_string(),
                 )));
             }
-            security::hash_file(path, algo, sudo_pass).await
+            security::hash_file(path, algo, None).await
         }
 
         "dns_lookup" => {
@@ -1785,7 +1803,7 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
                     "No target provided for dns_lookup. Pass target=<domain_or_ip>".to_string(),
                 )));
             }
-            security::dns_lookup(target, mode, sudo_pass).await
+            security::dns_lookup(target, mode, None).await
         }
 
         "inspect_cert" => {
@@ -1800,7 +1818,7 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
                     "No target provided for inspect_cert. Pass target=<host>".to_string(),
                 )));
             }
-            security::inspect_cert(target, port, sudo_pass, &config.llm.scan_allowlist).await
+            security::inspect_cert(target, port, None, &config.llm.scan_allowlist).await
         }
 
         "inspect_headers" => {
@@ -1814,7 +1832,7 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
                     "No target provided for inspect_headers. Pass target=<url_or_host>".to_string(),
                 )));
             }
-            security::inspect_headers(target, sudo_pass, &config.llm.scan_allowlist).await
+            security::inspect_headers(target, None, &config.llm.scan_allowlist).await
         }
 
         "remember_project" => {
@@ -2015,7 +2033,7 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
         "notify" => {
             let title = args["title"].as_str().unwrap_or("Luna");
             let body = args["body"].as_str().unwrap_or("");
-            desktop::notify(title, body, sudo_pass).await?;
+            desktop::notify(title, body, None).await?;
             Ok("Notification sent".into())
         }
 
@@ -2030,7 +2048,7 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
                 "uptime"  => "uptime -p".to_string(),
                 _         => "cat /sys/class/power_supply/BAT0/capacity 2>/dev/null | xargs -I{} echo 'Battery: {}%'; free -h | awk '/^Mem:/ {print \"RAM: \" $3 \"/\" $2}'; uptime -p; df -h / | awk 'NR>1 {print \"/: \" $3 \"/\" $2}'".to_string(),
             };
-            let result = shell::run_command(&cmd, sudo_pass).await?;
+            let result = shell::run_command(&cmd, None).await?;
             Ok(result.stdout.trim().to_string())
         }
 
@@ -2040,13 +2058,13 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
                 "write" => {
                     let content = args["content"].as_str().unwrap_or("");
                     let cmd = format!("printf '%s' '{}' | wl-copy", content.replace('\'', "'\\''"));
-                    shell::run_command(&cmd, sudo_pass).await?;
+                    shell::run_command(&cmd, None).await?;
                     Ok("Copied to clipboard".to_string())
                 }
                 _ => {
                     let result = shell::run_command(
                         "wl-paste 2>/dev/null || xclip -o 2>/dev/null || echo 'clipboard empty'",
-                        sudo_pass,
+                        None,
                     )
                     .await?;
                     Ok(result.stdout.trim().to_string())
@@ -2058,6 +2076,21 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
             let url = args["url"].as_str().unwrap_or("");
             if url.is_empty() {
                 anyhow::bail!("No URL provided");
+            }
+            let parsed = reqwest::Url::parse(url).context("Invalid URL")?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                anyhow::bail!("Refused URL scheme '{}': only http/https allowed", parsed.scheme());
+            }
+            if let Some(host) = parsed.host_str() {
+                let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+                if h == "localhost"
+                    || h == "127.0.0.1"
+                    || h == "::1"
+                    || h == "0.0.0.0"
+                    || h == "169.254.169.254"
+                {
+                    anyhow::bail!("Refused local/metadata host '{}' in fetch_page", host);
+                }
             }
             // Try Firecrawl keyless first (handles JS-rendered pages)
             match fetch_page_firecrawl(url).await {
@@ -2073,7 +2106,7 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
                          | sed 's/<[^>]*>//g' | sed '/^[[:space:]]*$/d' | head -200",
                         safe_url
                     );
-                    let result = shell::run_command(&cmd, sudo_pass).await?;
+                    let result = shell::run_command(&cmd, None).await?;
                     if result.stdout.trim().is_empty() {
                         Ok("Could not fetch page".to_string())
                     } else {
@@ -2400,7 +2433,7 @@ echo "ARTIST=$ARTIST"
 echo "ALBUM=$ALBUM"
 echo "STATUS=$STATUS"
 "#;
-            let result = shell::run_command(script.trim(), sudo_pass).await?;
+            let result = shell::run_command(script.trim(), None).await?;
             let stdout = result.stdout.trim().to_string();
             if stdout.contains("NO_PLAYER") || stdout.is_empty() {
                 Ok("No media player found running. Start Spotify or another \

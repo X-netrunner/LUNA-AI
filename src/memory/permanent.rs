@@ -56,7 +56,7 @@ impl PermanentMemory {
             anyhow::bail!("Cannot remember empty fact");
         }
 
-        if !["user", "system", "preference", "general"].contains(&category) {
+        if !["user", "system", "preference", "general", "workflow"].contains(&category) {
             anyhow::bail!("Unknown memory category: {category}");
         }
         if content.chars().count() > 1000 || content.chars().any(char::is_control) {

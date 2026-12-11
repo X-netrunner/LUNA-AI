@@ -288,18 +288,18 @@ if [[ -e "$BACKUP_DEV" ]]; then
     fi
     if mountpoint -q "$BACKUP_MNT"; then
         # UUID sanity check — never copy to the wrong disk
-        mounted_uuid=$(sudo blkid -s UUID -o value "$BACKUP_DEV" 2>/dev/null)
-        if [[ -n "$mounted_uuid" && "$mounted_uuid" != "$BACKUP_UUID" ]]; then
-            check_fail "$BACKUP_DEV is UUID $mounted_uuid, expected $BACKUP_UUID — refusing to backup"
+        mounted_uuid=$(sudo blkid -s UUID -o value "$BACKUP_DEV" 2>/dev/null || true)
+        if [[ -z "$mounted_uuid" || "$mounted_uuid" != "$BACKUP_UUID" ]]; then
+            check_fail "$BACKUP_DEV UUID is '${mounted_uuid:-unknown}', expected $BACKUP_UUID — refusing to backup"
         else
             mkdir -p "$BACKUP_ROOT"
             PREV=$(ls -1dt "$BACKUP_ROOT"/*/ 2>/dev/null | head -1)
             BACKUP_PATH="$BACKUP_ROOT/$(date +%F_%H%M)"
             mkdir -p "$BACKUP_PATH"
-            LINK=""
-            [[ -n "$PREV" ]] && LINK="--link-dest=$PREV"
+            LINK_ARGS=()
+            [[ -n "$PREV" ]] && LINK_ARGS=("--link-dest=$PREV")
             log "↻ Starting incremental rsync -> $BACKUP_PATH (this will take a while)..."
-            if rsync -a $LINK \
+            if rsync -a "${LINK_ARGS[@]}" \
                 --exclude=".cache" \
                 --exclude=".gvfs" \
                 --exclude=".local/share/Trash" \

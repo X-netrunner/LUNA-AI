@@ -1426,24 +1426,40 @@ impl LunaConfig {
 
         // Rewrite via toml_edit so user comments and formatting survive
         // (e.g. "turn on debug mode" only flips one leaf value).
-        let mut doc: toml_edit::DocumentMut = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_default();
-        let as_value = toml::Value::try_from(self).context("Failed to convert config")?;
+        let raw_disk = if path.exists() {
+            Some(
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("Failed to read config at {:?}", path))?,
+            )
+        } else {
+            None
+        };
+        let mut doc: toml_edit::DocumentMut = match raw_disk.as_deref() {
+            Some(s) if !s.trim().is_empty() => s
+                .parse()
+                .context("Failed to parse existing luna.toml; refusing to overwrite")?,
+            _ => toml_edit::DocumentMut::new(),
+        };
+
+        // Preserve "keyring:<name>" references from disk so in-memory resolved
+        // secrets are never written back to luna.toml in plaintext.
+        let mut to_save = self.clone();
+        if let Some(ref raw) = raw_disk {
+            if let Ok(disk_cfg) = toml::from_str::<LunaConfig>(raw) {
+                preserve_keyring_ref(&disk_cfg.search.tavily_api_key, &mut to_save.search.tavily_api_key);
+                preserve_keyring_ref(&disk_cfg.search.gemini_api_key, &mut to_save.search.gemini_api_key);
+                preserve_keyring_ref(&disk_cfg.todoist.api_token, &mut to_save.todoist.api_token);
+                preserve_keyring_ref(&disk_cfg.spotify.client_id, &mut to_save.spotify.client_id);
+                preserve_keyring_ref(&disk_cfg.spotify.client_secret, &mut to_save.spotify.client_secret);
+                preserve_keyring_ref(&disk_cfg.spotify.refresh_token, &mut to_save.spotify.refresh_token);
+            }
+        }
+
+        let as_value = toml::Value::try_from(&to_save).context("Failed to convert config")?;
         merge_toml_value(doc.as_table_mut(), &as_value);
 
-        std::fs::write(&path, doc.to_string())
+        write_private(&path, &doc.to_string())
             .with_context(|| format!("Failed to write config to {:?}", path))?;
-
-        // Config can contain secrets — only the owner may read it
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&path, perms)
-                .context("Failed to restrict config file permissions")?;
-        }
 
         Self::restart_daemons_if_running();
         Ok(())
@@ -1456,19 +1472,18 @@ impl LunaConfig {
     /// one setting (the Halcyon window, `/model`) must use this instead. Comments and layout survive (toml_edit).
     pub fn set_leaf(dotted: &str, value: toml_edit::Value) -> Result<()> {
         let path = Self::config_path();
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = if path.exists() {
+            std::fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read config at {:?}", path))?
+        } else {
+            String::new()
+        };
         let out = edit_leaf(&text, dotted, value)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).context("Failed to create config directory")?;
         }
-        std::fs::write(&path, out)
+        write_private(&path, &out)
             .with_context(|| format!("Failed to write config to {:?}", path))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .context("Failed to restrict config file permissions")?;
-        }
         Self::restart_daemons_if_running();
         Ok(())
     }
@@ -1504,7 +1519,12 @@ impl LunaConfig {
 
 /// The pure half of `LunaConfig::set_leaf`: `text` with the one value `dotted` ("llm.model") set, everything else as it was.
 pub fn edit_leaf(text: &str, dotted: &str, value: toml_edit::Value) -> Result<String> {
-    let mut doc: toml_edit::DocumentMut = text.parse().unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = if text.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        text.parse()
+            .context("Failed to parse luna.toml; refusing to overwrite")?
+    };
     let mut parts: Vec<&str> = dotted.split('.').collect();
     let leaf = parts
         .pop()
@@ -1609,17 +1629,54 @@ fn secrets_path() -> Result<PathBuf> {
         .context("No config directory to keep secrets in (HOME is not set)")
 }
 
+fn preserve_keyring_ref(disk_val: &Option<String>, mem_val: &mut Option<String>) {
+    let Some(disk_str) = disk_val.as_deref() else {
+        return;
+    };
+    let Some(key_name) = disk_str.strip_prefix("keyring:") else {
+        return;
+    };
+    if let Some(ref cur) = *mem_val {
+        if cur.starts_with("keyring:") {
+            return;
+        }
+        if keyring_get(key_name).ok().as_deref() == Some(cur.as_str()) {
+            *mem_val = Some(disk_str.to_string());
+        }
+    }
+}
+
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    f.write_all(text.as_bytes())
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("luna"),
+        uuid::Uuid::new_v4()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 /// Store a secret — tries OS keyring first, falls back to encrypted file.
@@ -1627,6 +1684,20 @@ pub fn keyring_set(name: &str, secret: &str) -> Result<()> {
     // Try OS keyring first
     if let Ok(entry) = keyring::Entry::new("luna", name) {
         if entry.set_password(secret).is_ok() {
+            // Remove any stale fallback entry from secrets.toml
+            if let Ok(path) = secrets_path() {
+                if path.exists() {
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        if let Ok(mut tbl) = toml::from_str::<toml::Table>(&raw) {
+                            if tbl.remove(name).is_some() {
+                                if let Ok(s) = toml::to_string_pretty(&tbl) {
+                                    let _ = write_private(&path, &s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
     }
@@ -1641,7 +1712,12 @@ pub fn keyring_set(name: &str, secret: &str) -> Result<()> {
     let mut secrets = if path.exists() {
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read secrets at {:?}", path))?;
-        toml::from_str::<toml::Table>(&raw).unwrap_or_default()
+        if raw.trim().is_empty() {
+            toml::Table::new()
+        } else {
+            toml::from_str::<toml::Table>(&raw)
+                .with_context(|| format!("Failed to parse secrets at {:?}; refusing to overwrite", path))?
+        }
     } else {
         toml::Table::new()
     };

@@ -15,11 +15,11 @@ use std::path::PathBuf;
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct EmbedCache(HashMap<String, Vec<f32>>);
 
-fn cache_path() -> PathBuf {
+fn cache_path(name: &str) -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("luna")
-        .join("fact_embeddings.json")
+        .join(name)
 }
 
 fn content_key(content: &str) -> String {
@@ -49,12 +49,24 @@ pub async fn relevant_facts<'a>(
     facts: &'a [Fact],
     k: usize,
 ) -> Option<Vec<&'a Fact>> {
+    relevant_facts_in("fact_embeddings.json", base_url, embedding_model, query, facts, k).await
+}
+
+pub async fn relevant_facts_in<'a>(
+    cache_name: &str,
+    base_url: &str,
+    embedding_model: &str,
+    query: &str,
+    facts: &'a [Fact],
+    k: usize,
+) -> Option<Vec<&'a Fact>> {
     if facts.is_empty() || query.trim().is_empty() {
         return None;
     }
 
+    let path = cache_path(cache_name);
     let client = crate::llm::ollama::OllamaClient::new(base_url, "unused", 0.0, 1);
-    let mut cache: EmbedCache = std::fs::read_to_string(cache_path())
+    let mut cache: EmbedCache = std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -88,7 +100,13 @@ pub async fn relevant_facts<'a>(
         facts.iter().map(|f| content_key(&f.content)).collect();
     cache.0.retain(|k, _| live.contains(k));
     if let Ok(json) = serde_json::to_string(&cache) {
-        let _ = std::fs::write(cache_path(), json);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 
     let mut scored: Vec<(f32, &Fact)> = facts

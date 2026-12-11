@@ -428,13 +428,11 @@ fn run_wayland(mut rx: mpsc::UnboundedReceiver<State>) {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        draw_frame(&mut mmap, state, now, font.as_ref());
+        let use_a = frame.is_multiple_of(2);
+        let offset = if use_a { 0 } else { FRAME_BYTES };
+        draw_frame(&mut mmap[offset..offset + FRAME_BYTES], state, now, font.as_ref());
 
-        let buffer = if frame.is_multiple_of(2) {
-            &buf_a
-        } else {
-            &buf_b
-        };
+        let buffer = if use_a { &buf_a } else { &buf_b };
         surface.attach(Some(buffer), 0, 0);
         surface.damage_buffer(0, 0, W as i32, H as i32);
         surface.commit();

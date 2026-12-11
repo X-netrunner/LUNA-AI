@@ -109,23 +109,19 @@ pub async fn run(mode: &str, sudo_pass: Option<&str>, fallback: bool) -> Result<
     let fallback_arg = if fallback { " --fallback" } else { "" };
 
     // Source the script into the same bash that owns the sudo shim — that way
-    // every `sudo` inside the script can use the stored password non-interactively.
-    // Never log the password.
-    let shim = match sudo_pass {
-        Some(pass) => {
-            let safe = pass.replace('\'', "'\\''");
-            format!(
-                "sudo() {{ echo '{}' | command sudo -S -p '' \"$@\"; }};",
-                safe
-            )
-        }
-        None => String::new(),
+    // every `sudo` inside the script reads `LUNA_SUDO_PASS` from the env
+    // without ever putting the password in `bash -c` argv.
+    let shim = if sudo_pass.is_some() {
+        "sudo() { printf '%s\\n' \"$LUNA_SUDO_PASS\" | command sudo -S -p '' \"$@\"; };"
+    } else {
+        ""
     };
 
+    let safe_path = path.to_string_lossy().replace('\'', "'\\''");
     let cmd = format!(
-        "{} source {} {}{}",
+        "{} source '{}' {}{}",
         shim,
-        path.display(),
+        safe_path,
         mode,
         fallback_arg
     );
@@ -134,7 +130,7 @@ pub async fn run(mode: &str, sudo_pass: Option<&str>, fallback: bool) -> Result<
         .await
         .context("Failed to run safety check")?;
     if output.exit_code != 0 {
-        tracing::warn!("safety_check exited {}{}", output.exit_code, output.stderr);
+        tracing::warn!("safety_check exited {}: {}", output.exit_code, output.stderr);
     }
 
     Ok(summarize_latest().unwrap_or_else(|| {

@@ -276,6 +276,14 @@ async fn execute_step(
                     navigate_miss_reason(url, &landed, wall.as_deref()),
                 ));
             }
+            if let Some(wall) = browser.page_wall_reason().await {
+                return Ok(ActionResult::fail(
+                    action_name,
+                    step_index,
+                    1,
+                    navigate_miss_reason(url, &landed, Some(&wall)),
+                ));
+            }
             // The landed URL is the receipt. On a redirect it differs from what
             // was asked for, and that difference is worth seeing.
             let note = if landed.trim_end_matches('/') == url.trim_end_matches('/') {
@@ -729,7 +737,7 @@ fn find_and_click_expr(description: &str) -> String {
     if (!hits.length) continue;
     const rect = el.getBoundingClientRect();
     let score = 0;
-    if (textOf(el).toLowerCase().includes(DESC)) score += 10;
+    if (textOf(el).toLowerCase().includes(DESC.toLowerCase())) score += 10;
     if (el.tagName === 'BUTTON' || el.tagName === 'A') score += 2;
     if (visible(el)) score += 1;
     if (hits.length > partialHits || (hits.length === partialHits && score > partialScore)) {{
@@ -745,6 +753,14 @@ fn find_and_click_expr(description: &str) -> String {
 
   const missing = words.filter(w => !hitsFor(best).includes(w));
   const label = (textOf(best) || best.getAttribute('aria-label') || best.id || best.tagName).replace(/\s+/g, ' ').trim().slice(0, 80);
+
+  if (!exact) {{
+    const lowerDesc = DESC.toLowerCase();
+    const isPurchase = ['buy now', 'place order', 'complete purchase', 'pay now', 'checkout', 'add to cart', 'add to bag'].some(k => lowerDesc.includes(k));
+    if (isPurchase) {{
+      return {{ ok: true, clicked: label, exact: false, missing }};
+    }}
+  }}
 
   const r = best.getBoundingClientRect();
   const x = r.left + r.width / 2, y = r.top + r.height / 2;
