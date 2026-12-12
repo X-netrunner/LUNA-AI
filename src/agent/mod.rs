@@ -4,7 +4,7 @@ pub mod learning;
 pub mod lessons;
 
 use crate::config::{LunaConfig, VoiceMode};
-use crate::llm::escalation::{classify_with_latch, QueryComplexity};
+use crate::llm::escalation::{classify_with_router, QueryComplexity};
 use crate::llm::ollama::OllamaClient;
 use crate::llm::react::ReactLoop;
 use crate::memory::Memory;
@@ -838,8 +838,16 @@ pub async fn run_routed_turn(
     // `whiterabbitneo-coder-tools`. A mislabelled model is worse than an
     // unlabelled one: it makes the security tier look like it is being skipped
     // when it is working.
+    let caps_summary = crate::capabilities::detect().summary();
+    let complexity = classify_with_router(
+        input,
+        &config.llm.base_url,
+        config.llm.router_model.as_deref(),
+        &caps_summary,
+    )
+    .await;
     let (mut active_react, mut effective_prompt, mut tier): (&ReactLoop, String, Tier) =
-        match classify_with_latch(input) {
+        match complexity {
             QueryComplexity::Simple => {
                 if let Some(fr) = fast_react.as_ref() {
                     (
@@ -1278,7 +1286,7 @@ pub async fn run_text(config: &LunaConfig) -> Result<()> {
         }
         // CLI streams reasoning straight to stdout from the client (term_output
         // is on), so these are never published here — nothing to do.
-        crate::activity::Event::Thinking { .. } => {}
+        crate::activity::Event::Thinking { .. } | crate::activity::Event::TextDelta { .. } => {}
     });
 
     let client = build_client(config);
@@ -1410,8 +1418,16 @@ pub async fn run_text(config: &LunaConfig) -> Result<()> {
         }
 
         let debug = config.logging.level == "debug";
+        let caps_summary = crate::capabilities::detect().summary();
+        let complexity = classify_with_router(
+            &input,
+            &config.llm.base_url,
+            config.llm.router_model.as_deref(),
+            &caps_summary,
+        )
+        .await;
         let (mut active_react, mut effective_prompt, mut tier): (&ReactLoop, String, Tier) =
-            match classify_with_latch(&input) {
+            match complexity {
                 QueryComplexity::Simple => {
                     if let Some(fr) = fast_react.as_ref() {
                         (
@@ -1727,8 +1743,16 @@ async fn answer_input(
         deep_unrestricted: deep_unrestricted_react,
     } = tiers;
     let debug = config.logging.level == "debug";
+    let caps_summary = crate::capabilities::detect().summary();
+    let complexity = classify_with_router(
+        input,
+        &config.llm.base_url,
+        config.llm.router_model.as_deref(),
+        &caps_summary,
+    )
+    .await;
     let (mut active_react, mut effective_prompt, mut tier): (&ReactLoop, String, Tier) =
-        match classify_with_latch(input) {
+        match complexity {
             QueryComplexity::Simple => {
                 if let Some(fr) = fast_react {
                     (

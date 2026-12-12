@@ -517,6 +517,87 @@ pub fn classify_with_latch(input: &str) -> QueryComplexity {
     direct
 }
 
+/// Hybrid 2-stage router: uses `classify_with_latch` first (0 ms) and, when an
+/// optional tiny `router_model` is configured and the query isn't an obvious
+/// greeting or already-latched security turn, asks the tiny model to pick
+/// `FAST | MAIN | DEEP | SECURITY`. Falls back to the heuristic result on any
+/// error or timeout (>600 ms).
+pub async fn classify_with_router(
+    input: &str,
+    base_url: &str,
+    router_model: Option<&str>,
+    capabilities_summary: &str,
+) -> QueryComplexity {
+    let heuristic = classify_with_latch(input);
+    let Some(model) = router_model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return heuristic;
+    };
+    if heuristic == QueryComplexity::Security || is_greeting_like(input) {
+        return heuristic;
+    }
+
+    let prompt = format!(
+        "Classify the user request into exactly ONE label based on what model tier it needs.\n\
+         Connected tools: {capabilities_summary}\n\
+         Labels:\n\
+         - FAST: simple chat, quick trivia, short answer, no tools or coding needed\n\
+         - MAIN: needs tools (files, shell, web search, reminders, firewall/antivirus status, music, Halcyon)\n\
+         - DEEP: complex coding, debugging, refactoring, architecture, multi-step analysis\n\
+         - SECURITY: exploit/PoC authoring, pentest, CTF, firewall/antivirus security actions\n\
+         Reply with ONE word only: FAST, MAIN, DEEP, or SECURITY.\n\n\
+         Request: {input}"
+    );
+
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": false,
+        "think": false,
+        "keep_alive": -1,
+        "options": {
+            "temperature": 0.0,
+            "num_predict": 12,
+            "num_ctx": 1024
+        }
+    });
+
+    let url = format!("{}/api/chat", base_url.trim_end_matches('/'));
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(600))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return heuristic,
+    };
+
+    let Ok(resp) = client.post(&url).json(&body).send().await else {
+        return heuristic;
+    };
+    if !resp.status().is_success() {
+        return heuristic;
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return heuristic;
+    };
+    let raw = json["message"]["content"].as_str().unwrap_or("");
+    parse_router_label(raw).unwrap_or(heuristic)
+}
+
+fn parse_router_label(raw: &str) -> Option<QueryComplexity> {
+    let word = raw
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| !c.is_ascii_alphabetic())
+        .to_ascii_uppercase();
+    match word.as_str() {
+        "FAST" | "SIMPLE" => Some(QueryComplexity::Simple),
+        "MAIN" | "TOOLS" => Some(QueryComplexity::Complex),
+        "DEEP" | "CODE" => Some(QueryComplexity::Deep),
+        "SECURITY" | "SEC" => Some(QueryComplexity::Security),
+        _ => None,
+    }
+}
+
 /// Clear the latch. Called on session reset (`clear`), so a new conversation
 /// cannot inherit the previous one's security context.
 pub fn reset_security_latch() {

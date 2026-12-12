@@ -1071,6 +1071,10 @@ impl OllamaClient {
                         print!("{}", clean);
                         use std::io::Write;
                         std::io::stdout().flush().ok();
+                    } else if !clean.is_empty() {
+                        crate::activity::publish(crate::activity::Event::TextDelta {
+                            delta: clean.clone(),
+                        });
                     }
                     full_text.push_str(&clean);
                 }

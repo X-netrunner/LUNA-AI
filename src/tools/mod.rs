@@ -591,6 +591,85 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         ToolDef {
             r#type: "function".into(),
             function: ToolFunction {
+                name: "halcyon_update".into(),
+                description: "Verify and run official Halcyon ecosystem updates (only official \
+                              X-netrunner GitHub repositories are accepted; any other URL or \
+                              tampered origin is refused with an error). Temporarily quiets \
+                              false-positive antivirus/watchdog noise during verified updates."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "verify", "update"]
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Repository name: Halcyon, LUNA-AI, ai-firewall, ai-antivirus, or halcyon-music"
+                        },
+                        "url": {
+                            "type": "string",
+                            "description": "Optional update URL to verify against the official X-netrunner allowlist"
+                        }
+                    },
+                    "required": ["action"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function".into(),
+            function: ToolFunction {
+                name: "scene_mode".into(),
+                description: "Switch coordinated desktop/security scene across Halcyon, adaptive \
+                              policy, music, and sysmode: coding, gaming, lockdown, or normal."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["coding", "gaming", "lockdown", "normal"]
+                        }
+                    },
+                    "required": ["mode"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function".into(),
+            function: ToolFunction {
+                name: "adaptive_policy".into(),
+                description: "Read or update Luna's adaptive user profile (trusted apps/ports, \
+                              preferred security mode, Halcyon UI taste, gaming/battery deferral). \
+                              Call when the user says 'always trust X', 'prefer Y in Halcyon', etc."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "show",
+                                "trust_app",
+                                "untrust_app",
+                                "trust_port",
+                                "untrust_port",
+                                "add_pref",
+                                "set_mode",
+                                "set_gaming_quiet",
+                                "set_battery_defer"
+                            ]
+                        },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }),
+            },
+        },
+        ToolDef {
+            r#type: "function".into(),
+            function: ToolFunction {
                 name: "remember".into(),
                 description: "Save a fact to permanent memory forever. Call proactively when \
                               learning important things about the user, their setup, or preferences.".into(),
@@ -2121,6 +2200,18 @@ async fn dispatch(tool_call: &ToolCall, config: &crate::config::LunaConfig) -> R
                     }
                 }
             }
+        }
+
+        "halcyon_update" => crate::update_guard::run_tool(args).await,
+
+        "scene_mode" => {
+            let mode = args["mode"].as_str().unwrap_or("");
+            crate::scene::apply_scene(mode, sudo_pass).await
+        }
+
+        "adaptive_policy" => {
+            let mut policy = crate::adaptive::AdaptivePolicy::load();
+            policy.apply_action(args)
         }
 
         "remember" => {

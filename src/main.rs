@@ -7,9 +7,11 @@
 //!   4. Start the agent loop
 
 mod activity;
+mod adaptive;
 mod agent;
 mod audio;
 mod browser;
+mod capabilities;
 mod config;
 mod daemon;
 mod exec;
@@ -19,12 +21,14 @@ mod llm;
 mod memory;
 mod overlay;
 mod recon;
+mod scene;
 mod stdio;
 mod stt;
 mod tools;
 mod tts;
 mod tui;
 mod unlock;
+mod update_guard;
 mod util;
 mod wake;
 

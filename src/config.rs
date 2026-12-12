@@ -187,6 +187,7 @@ impl Default for ExternalActionConfig {
                 // Can type, click, submit, and purchase on the web/desktop.
                 "browser_do".into(),
                 "desktop_do".into(),
+                "scene_mode".into(),
                 // NOTE: `sysmode` used to be here. It rewrites firewall/sysctl/audit
                 // posture on a live machine, so it belongs to `capability_tools`
                 // below -- which is the strictly stronger gate, requiring a
@@ -267,6 +268,8 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "verify_project",   // same execution policy as run_shell; executes repository tests
     // Halcyon status, docs, settings, notes, calendar, firewall and antivirus reads. The script refuses anything else under this tier.
     "halcyon_info",
+    "halcyon_update",
+    "adaptive_policy",
     "read_file",
     "find_file",
     "write_file", // local files only; her own source is blocked separately
@@ -397,6 +400,12 @@ pub struct LlmConfig {
     /// false = every question goes to `model`; the other tiers stay configured but unused.
     #[serde(default = "default_true")]
     pub auto_route: bool,
+    /// Optional tiny router model (e.g. `qwen2.5:0.5b` or `qwen3:0.6b`) that
+    /// classifies ambiguous prompts into `fast` / `main` / `deep` / `security`
+    /// before running the target model. Falls back to heuristic routing if unset
+    /// or on timeout.
+    #[serde(default)]
+    pub router_model: Option<String>,
     pub fast_model: Option<String>,
     /// Optional large model for complex reasoning / code (e.g. qwen3:8b).
     /// Queries needing deep thought are routed here instead of `model`.
@@ -704,6 +713,7 @@ impl Default for LlmConfig {
             max_tokens: 2048,
             enable_thinking: true,
             auto_route: true,
+            router_model: None,
             fast_model: None,
             deep_model: None,
             deep_temperature: default_deep_temperature(),

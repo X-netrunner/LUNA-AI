@@ -23,6 +23,9 @@ max_react_iterations = 30   # was 8. Write, run, read the error, fix needs room;
 [llm]
 base_url = "http://localhost:11434"
 model = "qwen3.5:9b"
+# Optional tiny router model (e.g. "qwen2.5:0.5b" or "qwen3:0.6b") to pick
+# FAST / MAIN / DEEP / SECURITY before running the target model.
+# router_model = "qwen2.5:0.5b"
 # Orchestrator candidate (4.9 GB, fits 6 GB VRAM, high BFCL tool-calling score): ToolACE-8B Q4_K_M.
 # Only switch after `ollama show <model>` lists "tools" — see docs/MODELS.md.
 temperature = 0.7

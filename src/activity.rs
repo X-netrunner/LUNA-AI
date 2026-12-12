@@ -63,6 +63,9 @@ pub enum Event {
     /// streams thinking straight to stdout. Subscribers accumulate the deltas to
     /// show reasoning live, instead of as a block after the answer lands.
     Thinking { delta: String },
+    /// A chunk of the final assistant text, published when not printing directly
+    /// to stdout (e.g. `--stdio` / Halcyon live streaming).
+    TextDelta { delta: String },
 }
 
 type Sink = Box<dyn Fn(&Event) + Send + Sync>;

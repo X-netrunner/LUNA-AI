@@ -75,9 +75,6 @@ fn split_words(s: &str) -> Vec<String> {
 
 /// Run one action of a tier. `tier` is `info`, `do` or `security` and is fixed by the caller (the tool's name), never by the model.
 pub async fn call(tier: &'static str, args: &Value, sudo_password: Option<&str>) -> Result<String> {
-    let script = script_path().context(
-        "Halcyon is not installed here (no ~/.config/Halcyon/scripts/halcyon-control.py), so there is nothing to control.",
-    )?;
     let action = args["action"].as_str().unwrap_or("").trim().to_string();
     if action.is_empty() {
         bail!("Pass action=<name>. Ask halcyon_info with action=overview first, or see the Halcyon manual in your instructions.");
@@ -86,6 +83,9 @@ pub async fn call(tier: &'static str, args: &Value, sudo_password: Option<&str>)
         bail!("Not an action: {action}");
     }
     let rest = split_args(&args["args"]);
+    let Some(script) = script_path() else {
+        return call_standalone(tier, &action, &rest, sudo_password).await;
+    };
     let mut cmd = tokio::process::Command::new("python3");
     cmd.arg(&script)
         .arg(tier)
@@ -120,6 +120,128 @@ pub async fn call(tier: &'static str, args: &Value, sudo_password: Option<&str>)
                 &text
             }
         ),
+    }
+}
+
+/// Standalone fallback (Case 1): when Halcyon is not installed, connect directly
+/// to `ai-firewall` and `ai-antivirus` if they were auto-discovered on this machine.
+async fn call_standalone(
+    tier: &'static str,
+    action: &str,
+    rest: &[String],
+    sudo_password: Option<&str>,
+) -> Result<String> {
+    let caps = crate::capabilities::detect();
+    if !caps.has_defense_suite() {
+        bail!(
+            "Halcyon is not installed here (no ~/.config/Halcyon/scripts/halcyon-control.py), \
+             and neither ai-firewall nor ai-antivirus was detected."
+        );
+    }
+    for arg in rest {
+        if arg.starts_with('-') {
+            bail!("Refused option-like argument in standalone mode: {arg}");
+        }
+    }
+
+    match (tier, action) {
+        ("info", "overview") => {
+            let mut sections = Vec::new();
+            if let Some(ref fw) = caps.ai_firewall {
+                let out = run_direct(fw, &["status"], None).await?;
+                sections.push(format!("=== ai-firewall ===\n{out}"));
+            }
+            if let Some(ref av) = caps.ai_antivirus {
+                let out = run_direct(av, &["status"], None).await?;
+                sections.push(format!("=== ai-antivirus ===\n{out}"));
+            }
+            Ok(sections.join("\n\n"))
+        }
+        ("info", "firewall") => {
+            let fw = caps.ai_firewall.as_ref().context("ai-firewall is not installed")?;
+            let sub = rest.first().map(String::as_str).unwrap_or("status");
+            if !matches!(sub, "status" | "bans" | "ports" | "history") {
+                bail!("Unsupported standalone firewall info subcommand '{sub}'");
+            }
+            run_direct(fw, &[sub], None).await
+        }
+        ("info", "antivirus") => {
+            let av = caps.ai_antivirus.as_ref().context("ai-antivirus is not installed")?;
+            let sub = rest.first().map(String::as_str).unwrap_or("status");
+            if !matches!(sub, "status" | "alerts" | "review" | "actions") {
+                bail!("Unsupported standalone antivirus info subcommand '{sub}'");
+            }
+            run_direct(av, &[sub], None).await
+        }
+        ("security", "fw-ban" | "fw-unban" | "fw-open" | "fw-close") => {
+            let fw = caps.ai_firewall.as_ref().context("ai-firewall is not installed")?;
+            let sub = action.strip_prefix("fw-").unwrap_or(action);
+            let mut argv = vec![sub.to_string()];
+            argv.extend(rest.iter().cloned());
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            run_direct(fw, &refs, sudo_password).await
+        }
+        ("security", "av-scan" | "av-ack" | "av-exception") => {
+            let av = caps.ai_antivirus.as_ref().context("ai-antivirus is not installed")?;
+            let sub = match action {
+                "av-scan" => "scan",
+                "av-ack" => "ack",
+                _ => "allow",
+            };
+            let need_sudo = action == "av-exception";
+            let mut argv = vec![sub.to_string()];
+            argv.extend(rest.iter().cloned());
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            run_direct(av, &refs, if need_sudo { sudo_password } else { None }).await
+        }
+        _ => bail!(
+            "Action '{action}' ({tier}) requires Halcyon (~/.config/Halcyon/scripts/halcyon-control.py)."
+        ),
+    }
+}
+
+async fn run_direct(
+    bin: &std::path::Path,
+    args: &[&str],
+    sudo_password: Option<&str>,
+) -> Result<String> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = if let Some(pw) = sudo_password {
+        let mut c = tokio::process::Command::new("sudo");
+        c.arg("-S").arg("-p").arg("").arg(bin).args(args);
+        c.stdin(std::process::Stdio::piped());
+        let _ = pw;
+        c
+    } else {
+        let mut c = tokio::process::Command::new(bin);
+        c.args(args);
+        c.stdin(std::process::Stdio::null());
+        c
+    };
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().with_context(|| format!("failed to start {}", bin.display()))?;
+    if let Some(pw) = sudo_password {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(format!("{pw}\n").as_bytes()).await;
+        }
+    }
+    let out = tokio::time::timeout(TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow::anyhow!("{} timed out", bin.display()))??;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if out.status.success() {
+        Ok(if text.is_empty() { "done".into() } else { text })
+    } else {
+        bail!("{}", if text.is_empty() { "command failed" } else { &text })
     }
 }
 
@@ -161,10 +283,12 @@ pub fn awareness() -> &'static str {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
+        let caps_block = crate::capabilities::detect().prompt_block();
+        let adaptive_block = crate::adaptive::AdaptivePolicy::load().prompt_block();
         if manual.is_empty() {
-            format!("\n\n## Halcyon\n{IDENTITY}\n")
+            format!("\n\n## Halcyon\n{IDENTITY}{caps_block}{adaptive_block}\n")
         } else {
-            format!("\n\n## Halcyon\n{IDENTITY}\n\n{manual}\n")
+            format!("\n\n## Halcyon\n{IDENTITY}\n\n{manual}{caps_block}{adaptive_block}\n")
         }
     })
 }

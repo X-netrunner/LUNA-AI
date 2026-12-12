@@ -2556,6 +2556,7 @@ impl TuiApp {
                         elapsed.elapsed().as_secs_f64()
                     ),
                     crate::activity::Event::Thinking { .. } => unreachable!("handled above"),
+                    crate::activity::Event::TextDelta { .. } => return,
                 };
                 let _ = activity_tx.send(AppEvent::Activity(line));
             });

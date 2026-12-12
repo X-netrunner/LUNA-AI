@@ -70,6 +70,7 @@ fn activity_event(ev: &crate::activity::Event) -> Value {
             "secs": (elapsed.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         }),
         Event::Thinking { delta } => json!({"type": "thinking", "delta": delta}),
+        Event::TextDelta { delta } => json!({"type": "text_delta", "delta": delta}),
     }
 }
 

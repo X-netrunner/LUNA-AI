@@ -196,9 +196,31 @@ pub async fn run(config: LunaConfig) -> Result<()> {
             }
         }
 
+        let adaptive_policy = crate::adaptive::AdaptivePolicy::load();
+        let defer_reason = if crate::update_guard::is_verified_update_active() {
+            Some("verified Halcyon update in progress")
+        } else {
+            crate::adaptive::should_defer_heavy_work(&adaptive_policy).await
+        };
+
+        // ── 7b. Cross-stack security correlation (antivirus + firewall) ─────
+        if let Some(alert_summary) = crate::adaptive::poll_security_correlation().await {
+            tracing::warn!("Security correlation:\n{}", alert_summary);
+            notify("Luna Security", &alert_summary).await;
+        }
+        if let Some(svc_diag) = crate::adaptive::check_service_health().await {
+            tracing::warn!("Service health:\n{}", svc_diag);
+            notify("Luna Service Doctor", &svc_diag).await;
+        }
+
         // ── 8. Monthly system re-index (detached — find over home can
         // take minutes on first run; don't stall the watchdog) ────────────
-        if config.daemon.index_learn_days > 0 {
+        static INDEX_RUNNING: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if config.daemon.index_learn_days > 0
+            && defer_reason.is_none()
+            && !INDEX_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             let days = config.daemon.index_learn_days;
             let sudo = config.agent.sudo_password.clone();
             tokio::spawn(async move {
@@ -210,12 +232,13 @@ pub async fn run(config: LunaConfig) -> Result<()> {
                     Ok(None) => {}
                     Err(e) => tracing::warn!("System indexing failed: {}", e),
                 }
+                INDEX_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
             });
         }
 
         // ── 9. Weekly safety check (detached — ClamAV + pacman -Syu can
         // take up to an hour; never stall the watchdog) ────────────────────
-        if config.daemon.safety_check_days > 0 {
+        if config.daemon.safety_check_days > 0 && defer_reason.is_none() {
             let due = job_due("safety_check", config.daemon.safety_check_days);
             let running = crate::tools::safety::is_running();
             if due && !running {
@@ -234,9 +257,13 @@ pub async fn run(config: LunaConfig) -> Result<()> {
         }
 
         // ── 10. Weekly backup (/dev/sda1 only — skipped while unplugged) ──
+        static BACKUP_RUNNING: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         if config.daemon.backup_days > 0
+            && defer_reason.is_none()
             && job_due("backup", config.daemon.backup_days)
             && std::path::Path::new("/dev/sda1").exists()
+            && !BACKUP_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             let sudo = config.agent.sudo_password.clone();
             tokio::spawn(async move {
@@ -248,7 +275,11 @@ pub async fn run(config: LunaConfig) -> Result<()> {
                     }
                     Err(e) => tracing::warn!("Backup failed: {}", e),
                 }
+                BACKUP_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
             });
+        }
+        if let Some(reason) = defer_reason {
+            tracing::debug!("Deferred heavy background jobs ({})", reason);
         }
 
         tracker.save_if_dirty();
